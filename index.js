@@ -11,13 +11,21 @@ const app = express();
 // Production e shudhu Next.js CLIENT_URL theke allow — local development e
 // localhost:3000 kaj korbe. CLIENT_URL set na thakle (purano setup) shob
 // origin allow kore fell, jeno live site e kono CORS error na ashe.
+// CLIENT_URL comma-separated holeo kaj korbe; trailing slash trim kora hoy.
+const clientUrls = (process.env.CLIENT_URL || "")
+  .split(",")
+  .map((url) => url.trim().replace(/\/+$/, ""))
+  .filter(Boolean);
+
+const clientOrigin = clientUrls[0] || "";
+
 const allowedOrigins = [
-  process.env.CLIENT_URL,
+  ...clientUrls,
   "http://localhost:3000",
   "http://127.0.0.1:3000",
-].filter(Boolean);
+];
 
-const restrictCors = !process.env.CLIENT_URL;
+const restrictCors = clientUrls.length === 0;
 
 app.use(
   cors({
@@ -54,9 +62,9 @@ const stripe = process.env.STRIPE_SECRET_KEY
 const FREE_ACTIVE_ITEM_LIMIT = 3;
 
 const client = new MongoClient(process.env.MONGODB_URI);
-let groupCollection;
+let connected = false;
 
-// ============ NEW: Pizza menu er jonno duti notun collection ============
+// ============ Pizza menu er jonno duti collection ============
 // menuItems  -> vendor ra je pizza item add korbe (image er "Add Menu Item" form)
 // categories -> vendor ra je category toiri korbe (dropdown + tabs)
 let menuCollection;
@@ -76,13 +84,12 @@ let userCollection;
 // ডাটাবেস কানেকশন ফাংশন
 async function connectToMongoDB() {
   try {
-    if (!groupCollection) {
+    if (!connected) {
       await client.connect();
       console.log("You successfully connected to MongoDB!");
       const db = client.db("pizzahub");
-      groupCollection = db.collection("groups");
 
-      // ============ NEW: menu + category collection o init ============
+      // ============ menu + category collection ============
       menuCollection = db.collection("menuItems");
       categoryCollection = db.collection("categories");
       orderCollection = db.collection("orders");
@@ -90,8 +97,10 @@ async function connectToMongoDB() {
       // ============ PAYMENT collections ============
       transactionCollection = db.collection("transactions");
       userCollection = db.collection("user"); // better-auth er user collection
+
+      connected = true;
     }
-    return groupCollection;
+    return menuCollection;
   } catch (err) {
     console.error("MongoDB Connection Error:", err);
     throw err;
@@ -125,7 +134,7 @@ const verifyToken = async (req, res, next) => {
   }
 
   const JWKS = createRemoteJWKSet(
-    new URL(`${process.env.CLIENT_URL}/api/auth/jwks`),
+    new URL(`${clientOrigin}/api/auth/jwks`),
   );
 
   try {
@@ -163,7 +172,7 @@ const verifyRole =
     }
 
     const JWKS = createRemoteJWKSet(
-      new URL(`${process.env.CLIENT_URL}/api/auth/jwks`),
+      new URL(`${clientOrigin}/api/auth/jwks`),
     );
 
     try {
@@ -198,7 +207,7 @@ const getVerifiedUser = async (req) => {
 
   try {
     const JWKS = createRemoteJWKSet(
-      new URL(`${process.env.CLIENT_URL}/api/auth/jwks`),
+      new URL(`${clientOrigin}/api/auth/jwks`),
     );
     const { payload } = await jwtVerify(token, JWKS);
     return payload;
@@ -337,176 +346,11 @@ const fulfillCheckoutSession = async (session, verifiedVia) => {
 };
 
 app.get("/", (req, res) => {
-  res.send("Hello World from PH..");
-});
-
-app.post("/groups", verifyToken, verifyAdmin, async (req, res) => {
-  const data = req.body;
-  const result = await groupCollection.insertOne(data);
-  res.send(result);
-});
-
-app.get("/groups", async (req, res) => {
-  try {
-    const groups = await groupCollection
-      .find()
-      .sort({ createdAt: -1 })
-      .toArray();
-    res.send(groups);
-  } catch (err) {
-    res
-      .status(500)
-      .send({ message: "Failed to fetch groups", error: err.message });
-  }
-});
-
-app.get("/groups/:id", verifyToken, async (req, res) => {
-  try {
-    const group = await groupCollection.findOne({
-      _id: new ObjectId(req.params.id),
-    });
-    if (!group) return res.status(404).send({ message: "Group not found" });
-    res.send(group);
-  } catch (err) {
-    res
-      .status(500)
-      .send({ message: "Failed to fetch group", error: err.message });
-  }
-});
-
-app.get("/my-groups/:email", verifyToken, async (req, res) => {
-  try {
-    // Ownership: shudhu nijer groups
-    if (req.params.email !== req.user?.email && req.user?.role !== "admin") {
-      return res.status(403).send({ message: "You can only view your own groups." });
-    }
-
-    const groups = await groupCollection
-      .find({ userEmail: req.params.email })
-      .sort({ createdAt: -1 })
-      .toArray();
-    res.send(groups);
-  } catch (err) {
-    res
-      .status(500)
-      .send({ message: "Failed to fetch groups", error: err.message });
-  }
-});
-
-app.put("/groups/:id", verifyToken, async (req, res) => {
-  try {
-    const group = await groupCollection.findOne({
-      _id: new ObjectId(req.params.id),
-    });
-    if (!group) return res.status(404).send({ message: "Group not found" });
-
-    // OWNER CHECK: shudhu nijer group (ba admin) update
-    if (
-      req.user?.role !== "admin" &&
-      group.userEmail !== req.user?.email
-    ) {
-      return res.status(403).send({ message: "You can only update your own groups" });
-    }
-
-    // Field whitelist — client jeta pathabe shudhu oi gulo
-    const updates = {};
-    if (req.body.title !== undefined) updates.title = req.body.title;
-    if (req.body.description !== undefined)
-      updates.description = req.body.description;
-
-    const result = await groupCollection.updateOne(
-      { _id: new ObjectId(req.params.id) },
-      { $set: updates },
-    );
-    res.send(result);
-  } catch (err) {
-    res
-      .status(500)
-      .send({ message: "Failed to update group", error: err.message });
-  }
-});
-
-app.delete("/groups/:id", verifyToken, async (req, res) => {
-  try {
-    const group = await groupCollection.findOne({
-      _id: new ObjectId(req.params.id),
-    });
-    if (!group) return res.status(404).send({ message: "Group not found" });
-
-    // OWNER CHECK: shudhu nijer group (ba admin) delete
-    if (
-      req.user?.role !== "admin" &&
-      group.userEmail !== req.user?.email
-    ) {
-      return res.status(403).send({ message: "You can only delete your own groups" });
-    }
-
-    const result = await groupCollection.deleteOne({
-      _id: new ObjectId(req.params.id),
-    });
-    res.send(result);
-  } catch (err) {
-    res
-      .status(500)
-      .send({ message: "Failed to delete group", error: err.message });
-  }
-});
-
-app.post("/groups/:id/join", verifyToken, async (req, res) => {
-  try {
-    // Email TOKEN theke — client body theke na (spoof protection)
-    const email = req.user?.email;
-    const groupId = req.params.id;
-
-    if (!email) return res.status(400).send({ message: "Email is required" });
-
-    const group = await groupCollection.findOne({ _id: new ObjectId(groupId) });
-    if (!group) return res.status(404).send({ message: "Group not found" });
-
-    if (group.userEmail === email) {
-      return res
-        .status(400)
-        .send({ message: "You are the creator of this group" });
-    }
-
-    if (group.members && group.members.includes(email)) {
-      return res
-        .status(400)
-        .send({ message: "You have already joined this group" });
-    }
-
-    const result = await groupCollection.updateOne(
-      { _id: new ObjectId(groupId) },
-      { $addToSet: { members: email } },
-    );
-
-    res.send({ success: true, message: "Joined successfully", result });
-  } catch (err) {
-    res.status(500).send({ message: "Failed to join", error: err.message });
-  }
-});
-
-app.get("/joined-groups/:email", verifyToken, async (req, res) => {
-  try {
-    // Ownership: shudhu nijer joined groups
-    if (req.params.email !== req.user?.email && req.user?.role !== "admin") {
-      return res.status(403).send({ message: "You can only view your own groups." });
-    }
-
-    const groups = await groupCollection
-      .find({ members: req.params.email })
-      .sort({ createdAt: -1 })
-      .toArray();
-    res.send(groups);
-  } catch (err) {
-    res
-      .status(500)
-      .send({ message: "Failed to fetch joined groups", error: err.message });
-  }
+  res.send("Welcome to pizzahub");
 });
 
 // ==================================================================
-// ============ NEW: MENU ITEM (PIZZA) + CATEGORY API ===============
+// ============ MENU ITEM (PIZZA) + CATEGORY API ====================
 // NOTE: approval / conditional system ekhono add kora hoyni —
 //       vendor jeta submit korbe shetai directly shob customer er kache chole jabe.
 // ==================================================================
@@ -544,7 +388,7 @@ app.get("/categories", async (req, res) => {
 });
 
 // ---------- POST /categories : vendor notun category toiri korbe ----------
-app.post("/categories", verifyToken, async (req, res) => {
+app.post("/categories", verifyRole("vendor"), async (req, res) => {
   try {
     const name = (req.body.name || "").trim();
     if (!name) return res.status(400).send({ message: "Name is required" });
@@ -575,7 +419,7 @@ app.post("/categories", verifyToken, async (req, res) => {
 });
 
 // ---------- POST /menu-items : vendor notun pizza item add korbe (login lagbe) ----------
-app.post("/menu-items", verifyToken, async (req, res) => {
+app.post("/menu-items", verifyRole("vendor"), async (req, res) => {
   try {
     const { name, category, price } = req.body;
 
@@ -663,7 +507,7 @@ app.post("/menu-items", verifyToken, async (req, res) => {
 // ---------- GET /menu-items/vendor/:email : nijer shob item (vendor dashboard) ----------
 // (ETA AGEBAR /menu-items/:id er AGE define korte hobe, na hole "vendor" ke id dhore nebe)
 // Ownership: shudhu nijer item dekhbe (admin chahle dekhte pare).
-app.get("/menu-items/vendor/:email", verifyToken, async (req, res) => {
+app.get("/menu-items/vendor/:email", verifyRole("vendor", "admin"), async (req, res) => {
   try {
     if (
       req.params.email !== req.user?.email &&
@@ -769,7 +613,7 @@ app.get("/menu-items/:id", async (req, res) => {
 // ---------- PUT /menu-items/:id : vendor nijer item update / availability manage ----------
 // Fields whitelist + status shudhu approved<->inactive (availability).
 // Admin o edit korte parbe (manage menu items).
-app.put("/menu-items/:id", verifyToken, async (req, res) => {
+app.put("/menu-items/:id", verifyRole("vendor", "admin"), async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(404).send({ message: "Menu item not found" });
@@ -889,7 +733,7 @@ app.put("/menu-items/:id", verifyToken, async (req, res) => {
 
 // ---------- DELETE /menu-items/:id : vendor nijer item delete korbe ----------
 // (My Menu Items page er "Delete" button ei API call kore)
-app.delete("/menu-items/:id", verifyToken, async (req, res) => {
+app.delete("/menu-items/:id", verifyRole("vendor", "admin"), async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(404).send({ message: "Menu item not found" });
@@ -1067,7 +911,7 @@ app.delete("/admin/menu-items/:id", verifyAdmin, async (req, res) => {
 //  - Default status "pending"
 //  - Vendor nijer item order korte parbe NA, admin order dite parbe NA
 //  - Duplicate active order (same item + delivery date) rokhte hobe
-app.post("/orders", verifyToken, async (req, res) => {
+app.post("/orders", verifyRole("customer", "vendor"), async (req, res) => {
   try {
     const { itemId, quantity, deliveryDate, deliveryAddress, message } =
       req.body;
@@ -1180,7 +1024,7 @@ app.post("/orders", verifyToken, async (req, res) => {
 });
 
 // ---------- GET /orders/customer/:email : customer nijer order (My Orders page) ----------
-app.get("/orders/customer/:email", verifyToken, async (req, res) => {
+app.get("/orders/customer/:email", verifyRole("customer", "admin"), async (req, res) => {
   try {
     // Ownership: shudhu nijer order dekhbe (admin chahle dekhte pare)
     if (
@@ -1205,7 +1049,7 @@ app.get("/orders/customer/:email", verifyToken, async (req, res) => {
 });
 
 // ---------- GET /orders/vendor/:email : vendor er sathe jukto order (Customer Orders page) ----------
-app.get("/orders/vendor/:email", verifyToken, async (req, res) => {
+app.get("/orders/vendor/:email", verifyRole("vendor", "admin"), async (req, res) => {
   try {
     if (
       req.params.email !== req.user?.email &&
@@ -1231,7 +1075,7 @@ app.get("/orders/vendor/:email", verifyToken, async (req, res) => {
 // ---------- PUT /orders/:id : vendor order er status badolbe (accept/reject) ----------
 // Rules (doc): shudhu PENDING order accept/reject kora jay, ar sheta
 // EKBAR — already decided order abar change kora jabe na.
-app.put("/orders/:id", verifyToken, async (req, res) => {
+app.put("/orders/:id", verifyRole("vendor", "admin"), async (req, res) => {
   try {
     const { status } = req.body;
 
@@ -1289,7 +1133,7 @@ app.put("/orders/:id", verifyToken, async (req, res) => {
 // ---------- POST /orders/:id/cancel : customer pending order cancel korbe ----------
 // Rules: shudhu NIJER ar shudhu PENDING order cancel.
 // (Accepted/Rejected/Cancelled already — cancel kora jabe na.)
-app.post("/orders/:id/cancel", verifyToken, async (req, res) => {
+app.post("/orders/:id/cancel", verifyRole("customer"), async (req, res) => {
   try {
     if (!ObjectId.isValid(req.params.id)) {
       return res.status(404).send({ message: "Order not found" });
@@ -1346,7 +1190,7 @@ app.post("/orders/:id/cancel", verifyToken, async (req, res) => {
 
 // ---------- POST /payments/verify : success page theke session_id ashe ----------
 // Backend Stripe diye nijei check kore "payment holei" premium dey.
-app.post("/payments/verify", verifyToken, async (req, res) => {
+app.post("/payments/verify", verifyRole("vendor"), async (req, res) => {
   try {
     if (!requireStripe(res)) return;
 
@@ -1512,7 +1356,7 @@ app.post("/payments/webhook", async (req, res) => {
 // ---------- GET /payments/subscription-status : nijer plan status ----------
 // NOTE: better-auth session cookie-cache 7 din cache kore, tai premium
 // flag session theke na, USER COLLECTION (DB) theke nite hobe.
-app.get("/payments/subscription-status", verifyToken, async (req, res) => {
+app.get("/payments/subscription-status", verifyRole("vendor"), async (req, res) => {
   try {
     const userId = getUserIdFromToken(req.user);
     const user = await findUserByToken(req.user);
@@ -1575,7 +1419,7 @@ app.get("/payments/subscription-status", verifyToken, async (req, res) => {
 });
 
 // ---------- POST /payments/cancel-subscription : vendor nijer subscription cancel ----------
-app.post("/payments/cancel-subscription", verifyToken, async (req, res) => {
+app.post("/payments/cancel-subscription", verifyRole("vendor"), async (req, res) => {
   try {
     if (!requireStripe(res)) return;
 
